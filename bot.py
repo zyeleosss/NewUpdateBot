@@ -39,7 +39,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 # ══════════════════════════════════════════════════════════════════════════════
 # CONFIG
 # ══════════════════════════════════════════════════════════════════════════════
-BOT_TOKEN   = os.environ.get("BOT_TOKEN",  "9239681137:AAFzBu1E9NFxPV9U3orHpGisUfpStS5jkto")
+BOT_TOKEN   = os.environ.get("BOT_TOKEN",  "9239681137:AAHrQfhNAVIjdsA15XX5OXeviBBnbz9XfZ4")
 ADMIN_IDS   = [int(x) for x in os.environ.get("ADMIN_IDS", "6566026385").split(",") if x.strip().isdigit()]
 BOT_NAME    = "ZYELEO_SHOPIv7"
 OWNER_TG    = "@zyeleo"
