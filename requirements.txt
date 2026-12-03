@@ -6,4 +6,6 @@ requests>=2.31.0
 python-telegram-bot==21.6
 httpx==0.27.2
 aiosqlite==0.20.0
-aiogram
+aiogram==3.31.0
+aiohttp==3.14.5
+requests==2.34.2

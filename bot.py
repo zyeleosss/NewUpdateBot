@@ -6,17 +6,13 @@
 ║   Engine: aiogram 3.x (async)        ║
 ╚══════════════════════════════════════╝
 
-V7 changes:
-  • Full aiogram 3.x rewrite, pure async handlers.
-  • Bot never freezes — all heavy work in asyncio.create_task, never blocks polling.
-  • sites.json / api.json / proxy.json — line-by-line persistence, auto-saved on
-    every mutation, auto-loaded on boot. Files are authoritative source of truth.
-  • Multi-user key (key_redeems) — distinct user per key.
-  • Bulk 10k chunk, stop button, welcome key, api health, 5-pass proxy.
-  • DB schema compatible with v6 (upgrade in place).
+V7.1:
+  • threading import fixed (NameError gone).
+  • Dashboard shows product price (variant.price pulled from discovery).
+  • Cleaner imports, requirements.txt minimal.
 """
 import asyncio, io, itertools, json, logging, os, random, re, sqlite3
-import string, time, uuid
+import string, threading, time, uuid
 from datetime import datetime, timezone, timedelta
 from html import escape as _html_escape
 from typing import Optional
@@ -40,7 +36,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 # ══════════════════════════════════════════════════════════════════════════════
 # CONFIG
 # ══════════════════════════════════════════════════════════════════════════════
-BOT_TOKEN   = os.environ.get("BOT_TOKEN",  "9239681137:AAGiS6TNWUr1dKB3rtWc1wLK06gogS9IeKQ")
+BOT_TOKEN   = os.environ.get("BOT_TOKEN",  "8832919810:AAH8xQrsYscA_ePu5U-SpevEDOzvg8lzbuo")
 ADMIN_IDS   = [int(x) for x in os.environ.get("ADMIN_IDS", "6566026385").split(",") if x.strip().isdigit()]
 BOT_NAME    = "ZYELEO_SHOPIv7"
 OWNER_TG    = "@zyeleo"
@@ -125,7 +121,7 @@ SEED_AU_GATEWAYS = [
 ]
 
 # ══════════════════════════════════════════════════════════════════════════════
-# FILE PERSISTENCE (line-by-line)
+# FILE PERSISTENCE
 # ══════════════════════════════════════════════════════════════════════════════
 _file_locks = {
     F_SITES: asyncio.Lock(),
@@ -214,15 +210,13 @@ def btn(text: str, cb: str = None, url: str = None, style: str = None) -> Inline
     kw = {"text": text}
     if cb:  kw["callback_data"] = cb
     if url: kw["url"] = url
-    # aiogram 3 supports style kwarg only on newer versions; guard it.
     try:
         return InlineKeyboardButton(**kw, style=style) if style else InlineKeyboardButton(**kw)
     except Exception:
         return InlineKeyboardButton(**kw)
 
 # ══════════════════════════════════════════════════════════════════════════════
-# DATABASE (same as v6 — users, keys, key_redeems, sessions, usage,
-#           au_gateways, bin_cache; sites/apis/proxies now come from JSON files)
+# DATABASE
 # ══════════════════════════════════════════════════════════════════════════════
 DB   = "shopii_v7.db"
 _dbl = threading.Lock()
@@ -278,7 +272,6 @@ def db_init():
 
 db_init()
 
-# ── user helpers ─────────────────────────────────────────────────────────────
 def db_upsert_user(uid, uname):
     with _dbl, dbc() as c:
         c.execute("""INSERT INTO users(uid,username,created) VALUES(?,?,?)
@@ -433,8 +426,8 @@ _site_cycle = None
 _bulk_active:   dict[int, bool]              = {}
 _bulk_stop:     dict[int, threading.Event]    = {}
 _running_tasks: dict[int, set]                = {}
+_user_cards:    dict[int, dict]               = {}
 
-# api health flags — mirrored from files at boot; kept in memory to avoid file reads per request
 _api_alive:  dict[str, bool] = {}
 _api_fails:  dict[str, int]  = {}
 _api_lastp:  dict[str, int]  = {}
@@ -472,7 +465,6 @@ def _mark_api(url: str, alive: bool):
     _api_lastp[url] = int(time.time())
     _refresh_api()
 
-# seed flags
 for u in _read_lines(F_APIS):
     _api_alive.setdefault(u, True)
     _api_fails.setdefault(u, 0)
@@ -492,9 +484,6 @@ def normalise_proxy(raw: str) -> str:
     if len(parts) == 4: return f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
     if len(parts) == 2: return "http://" + raw
     return raw
-
-def db_proxies_alive() -> list[str]:
-    return _read_lines(F_PROXY)
 
 async def _probe_proxy_once(proxy: str) -> bool:
     try:
@@ -704,16 +693,27 @@ def parse_cards(text: str) -> list:
 def _resp_icon(kind: str) -> str:
     return {"charged":"💎","approved":"✅","threeds":"🟡","declined":"❌","error":"🔴"}.get(kind,"⚪")
 
-def build_dashboard(uname, uid, total, done, s, last_cc, last_resp, last_site, gate="SHOPIFY"):
+def _fmt_price(price, currency) -> str:
+    if price is None or price == "":
+        return ""
+    try:
+        return f"{float(price):.2f} {currency or ''}".strip()
+    except (ValueError, TypeError):
+        return f"{price} {currency or ''}".strip()
+
+def build_dashboard(uname, uid, total, done, s, last_cc, last_resp, last_site,
+                    gate="SHOPIFY", last_price=None, last_currency=""):
     pct  = f"{(done/total*100):.1f}" if total else "0.0"
     elap = ist_elapsed(s["start_ts"])
     site_short = last_site.replace("https://","").replace("http://","")[:36] if last_site else "—"
     status = "✅ Dᴏɴᴇ" if done >= total else "🔄 Cʜᴇᴄᴋɪɴɢ..."
+    price_line = _fmt_price(last_price, last_currency)
     body = (
         f"◈ Gᴀᴛᴇ    ▸ <code>{gate}</code>\n"
         f"◈ Sᴛᴀᴛᴜꜱ  ▸ {status}\n{D2}\n"
         f"◈ Pʀᴏɢʀᴇꜱꜱ ▸ {pct}% | {done}/{total}\n"
         f"◈ Sɪᴛᴇ    ▸ <code>{site_short}</code>\n"
+        f"◈ Pʀɪᴄᴇ   ▸ <b>{price_line or '—'}</b>\n"
         f"◈ Cᴄ      ▸ <code>{last_cc}</code>\n"
         f"◈ Rᴇꜱ     ▸ {last_resp}\n{D2}\n"
         f"✅ Aᴘᴘʀᴏᴠᴇᴅ ▸ {s['approved']}\n"
@@ -850,7 +850,6 @@ dp.include_router(router)
 
 class St(StatesGroup):
     awaiting_site = State()
-    awaiting_broadcast = State()
 
 def guard_premium_msg(msg: Message) -> bool:
     uid = msg.from_user.id
@@ -917,7 +916,7 @@ async def cmd_redeem(msg: Message):
         await msg.reply(panel("❌ Iɴᴠᴀʟɪᴅ Kᴇʏ", f"◈ <code>{key}</code> ɴᴏᴛ ꜰᴏᴜɴᴅ.")); return
     if status == "already_redeemed_by_you":
         await msg.reply(panel("❌ Aʟʀᴇᴀᴅʏ Rᴇᴅᴇᴇᴍᴇᴅ",
-            f"◈ Yᴏᴜ ᴀʟʀᴇᴀᴅʏ ᴜꜱᴇᴅ ᴛʜɪꜱ ᴋᴇʏ.")); return
+            "◈ Yᴏᴜ ᴀʟʀᴇᴀᴅʏ ᴜꜱᴇᴅ ᴛʜɪꜱ ᴋᴇʏ.")); return
     if status == "used":
         await msg.reply(panel("❌ Kᴇʏ Eхᴘɪʀᴇᴅ", "◈ Tʜɪꜱ ᴋᴇʏ ʜᴀꜱ ʙᴇᴇɴ ꜰᴜʟʟʏ ᴜꜱᴇᴅ.")); return
     db_set_plan(uid, row["plan"], row["days"])
@@ -949,9 +948,9 @@ async def cmd_chk(msg: Message):
     if len(parts) > 1:
         card = parse_card(parts[1])
         if card:
+            _user_cards[uid] = {"cards":[card], "gate":"shopify"}
             await msg.reply(panel("🛒 Sɪᴛᴇ Mᴏᴅᴇ", "◈ Cʜᴏᴏꜱᴇ ꜱɪᴛᴇ ꜱᴏᴜʀᴄᴇ:"),
                             reply_markup=kb_site_mode())
-            _user_cards[uid] = {"cards":[card], "gate":"shopify"}
             return
     if msg.reply_to_message:
         rm = msg.reply_to_message
@@ -1065,7 +1064,7 @@ async def cmd_bin(msg: Message):
                                 f"◈ Bɪɴ ▸ <code>{b6}</code>\n◈ Iɴꜰᴏ ▸ {info}"))
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ADMIN
+# ADMIN commands
 # ══════════════════════════════════════════════════════════════════════════════
 @router.message(Command("genkey"))
 async def cmd_genkey(msg: Message):
@@ -1112,7 +1111,6 @@ async def cmd_ban(msg: Message):
         c.execute("UPDATE users SET plan='banned',expires=0 WHERE uid=?", (target,))
     await msg.reply(panel("🔨 Bᴀɴɴᴇᴅ", f"◈ UID ▸ <code>{target}</code>"))
 
-# ── ADD SITE / API / PROXY → persist to files ──────────────────────────────
 @router.message(Command("addsite"))
 async def cmd_addsite(msg: Message):
     if not guard_admin_msg(msg): return
@@ -1211,7 +1209,6 @@ async def cmd_addpxy(msg: Message):
     await msg.reply(panel("✅ Pʀᴏxɪᴇꜱ Aᴅᴅᴇᴅ",
         f"◈ Aᴅᴅᴇᴅ ▸ {added}\n◈ Tᴏᴛᴀʟ  ▸ {len(_read_lines(F_PROXY))}"))
 
-# ── /apihealth ─────────────────────────────────────────────────────────────
 async def _probe_api(url: str) -> bool:
     for path in ("/health", "/shopii/health", "/"):
         try:
@@ -1251,7 +1248,6 @@ async def cmd_apihealth(msg: Message):
     await wait.edit_text(panel("📡 API Hᴇᴀʟᴛʜ",
         f"◈ Aʟɪᴠᴇ   ▸ {alive}\n◈ Pᴀʀᴋᴇᴅ ▸ {dead}\n⏱ {ist_now()}"))
 
-# ── AU gateways ─────────────────────────────────────────────────────────────
 @router.message(Command("addau"))
 async def cmd_addau(msg: Message):
     if not guard_admin_msg(msg): return
@@ -1360,7 +1356,7 @@ async def cmd_stats(msg: Message):
     await msg.reply(panel("📊 Bᴏᴛ Sᴛᴀᴛꜱ", body, f"🤖 {BOT_NAME}"))
 
 # ══════════════════════════════════════════════════════════════════════════════
-# FSM — custom site
+# FSM
 # ══════════════════════════════════════════════════════════════════════════════
 @router.message(St.awaiting_site, F.text)
 async def handle_custom_site_input(msg: Message, state: FSMContext):
@@ -1374,11 +1370,8 @@ async def handle_custom_site_input(msg: Message, state: FSMContext):
         reply_markup=kb_proxy_mode())
 
 # ══════════════════════════════════════════════════════════════════════════════
-# CALLBACK ROUTER
+# CALLBACKS
 # ══════════════════════════════════════════════════════════════════════════════
-# per-user session storage (survives across callback edits)
-_user_cards: dict[int, dict] = {}
-
 async def _safe_edit(cb: CallbackQuery, text: str, markup=None):
     try:
         await cb.message.edit_text(text, reply_markup=markup)
@@ -1521,7 +1514,6 @@ async def cb_proxy_choice(cb: CallbackQuery):
     await cb.answer()
 
     if gate == "shopify":
-        # health gate in background — quick
         try:
             alive, parked = await _health_all_apis()
             if alive == 0:
@@ -1532,15 +1524,11 @@ async def cb_proxy_choice(cb: CallbackQuery):
         except Exception:
             pass
 
-    # launch worker as own task — polling never blocked
     asyncio.create_task(
         _worker(cb.message.chat.id, cb.message.message_id, uid, uname,
                 cards, gate, site, proxy)
     )
 
-# ══════════════════════════════════════════════════════════════════════════════
-# ADMIN CALLBACKS
-# ══════════════════════════════════════════════════════════════════════════════
 @router.callback_query(F.data == "adm_panel")
 async def cb_adm_panel(cb: CallbackQuery):
     uid = cb.from_user.id
@@ -1686,6 +1674,8 @@ async def _worker(cid, mid, uid, uname, cards, gate, site, proxy):
     charged_r, approved_r, threeds_r, dead_r, error_r = [], [], [], [], []
     last_cc = last_resp = "—"
     last_site = site or (au_gws[0]["ajax_url"] if au_gws else "—")
+    last_price = None
+    last_currency = ""
     dashboard_gate = "AUTH" if gate == "au" else "SHOPIFY"
     sem = asyncio.Semaphore(MAX_THREADS)
 
@@ -1698,6 +1688,7 @@ async def _worker(cid, mid, uid, uname, cards, gate, site, proxy):
     _running_tasks[uid] = task_set
 
     async def _one(card, idx):
+        nonlocal last_cc, last_resp, last_site, last_price, last_currency
         if stop_ev.is_set(): return
         try:
             if gate == "au":
@@ -1708,6 +1699,7 @@ async def _worker(cid, mid, uid, uname, cards, gate, site, proxy):
                 kind = classify_au(res)
                 resp = res.get("Response", "?")
                 card_site = res.get("Gateway", "Stripe Auth")
+                price_val = None; curr_val = ""
             else:
                 card_site = _next_site() or site
                 async with sem:
@@ -1715,6 +1707,8 @@ async def _worker(cid, mid, uid, uname, cards, gate, site, proxy):
                     res = await call_shopify(card, card_site, proxy, stop=stop_ev)
                 kind = classify(res)
                 resp = res.get("Response", "?")
+                price_val = res.get("Price") or None
+                curr_val  = res.get("Currency", "") or ""
 
             if stop_ev.is_set(): return
 
@@ -1724,13 +1718,17 @@ async def _worker(cid, mid, uid, uname, cards, gate, site, proxy):
                 bin_info = await _lookup_bin(num[:6])
 
             last_cc = card; last_resp = resp; last_site = card_site
+            last_price = price_val; last_currency = curr_val
+
+            price_tag = _fmt_price(price_val, curr_val)
+            entry_tail = f"{price_tag} | {bin_info}" if price_tag else bin_info
 
             if kind == "charged":
                 db_session_tick(uid, "charged")
-                charged_r.append(f"{card} | {card_site} | {resp} | {bin_info}")
+                charged_r.append(f"{card} | {card_site} | {resp} | {entry_tail}")
             elif kind == "approved":
                 db_session_tick(uid, "approved")
-                approved_r.append(f"{card} | {card_site} | {resp} | {bin_info}")
+                approved_r.append(f"{card} | {card_site} | {resp} | {entry_tail}")
             elif kind == "threeds":
                 db_session_tick(uid, "threeds")
                 threeds_r.append(f"{card} | {card_site} | {resp}")
@@ -1745,7 +1743,9 @@ async def _worker(cid, mid, uid, uname, cards, gate, site, proxy):
             if s and (idx % 5 == 0 or kind in ("charged", "approved", "threeds")):
                 await _edit(build_dashboard(uname, uid, total, idx+1, s,
                                            last_cc, last_resp, last_site,
-                                           gate=dashboard_gate), kb_stop(uid))
+                                           gate=dashboard_gate,
+                                           last_price=last_price,
+                                           last_currency=last_currency), kb_stop(uid))
 
             if kind in ("charged", "approved"):
                 hit = build_hit(uname, uid, card, res, kind, bin_info,
@@ -1786,7 +1786,9 @@ async def _worker(cid, mid, uid, uname, cards, gate, site, proxy):
     if s:
         await _edit(build_dashboard(uname, uid, total, checked, s,
                                     last_cc, last_resp, last_site,
-                                    gate=dashboard_gate), kb_done())
+                                    gate=dashboard_gate,
+                                    last_price=last_price,
+                                    last_currency=last_currency), kb_done())
 
     if checked > 1:
         txt = build_results_file(
@@ -1810,7 +1812,7 @@ async def _worker(cid, mid, uid, uname, cards, gate, site, proxy):
     _bulk_stop.pop(uid, None)
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PROXY SWEEP + HEALTH LOOP (async tasks, never block polling)
+# SWEEP + HEALTH LOOPS
 # ══════════════════════════════════════════════════════════════════════════════
 async def _sweep_proxies(notify_cid: int = 0):
     all_px = _read_lines(F_PROXY)
